@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Idle Game Prototype</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; background: white; }
+
+    #top-ui {
+      display: grid;
+      grid-template-columns: 1fr 260px;
+      gap: 16px;
+      padding: 16px;
+      padding-bottom: 80px;
+      align-items: start;
+    }
+
+    #center {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      align-items: flex-start;
+    }
+
+    #right { display: flex; flex-direction: column; gap: 8px; }
+
+    button {
+      background: #ccc;
+      border: none;
+      padding: 8px 12px;
+      cursor: pointer;
+      border-radius: 4px;
+      text-align: left;
+    }
+
+    .bar-card {
+      width: 560px;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 10px;
+      background: #fafafa;
+    }
+
+    .bar-card.inactive {
+      opacity: 0.55;
+      filter: grayscale(0.2);
+    }
+
+    .bar-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: baseline;
+      margin-bottom: 6px;
+      font-size: 12px;
+    }
+
+    .bar-title { font-weight: 600; }
+    .bar-meta { opacity: 0.75; }
+
+    .bar {
+      width: 100%;
+      height: 16px;
+      background: #444;
+      border-radius: 4px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .bar-progress {
+      height: 100%;
+      width: 0%;
+      background: #4caf50;
+      position: relative;
+      z-index: 1;
+    }
+
+    .bar-flash {
+      position: absolute;
+      top: 0; bottom: 0;
+      background: #e53935;
+      z-index: 2;
+      opacity: 1;
+      transition: opacity 0.5s linear;
+      pointer-events: none;
+    }
+
+    .bar-text {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 11px;
+      user-select: none;
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .bar-actions {
+      margin-top: 8px;
+      display: flex;
+      gap: 8px;
+    }
+
+    .bar-actions button { padding: 6px 10px; }
+
+    #bottom-bar {
+      position: fixed;
+      bottom: 0; left: 0; right: 0;
+      padding: 12px;
+      background: #eee;
+    }
+
+    #main-bar {
+      width: 100%;
+      height: 22px;
+      background: #444;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    #main-progress { height: 100%; width: 0%; background: #4caf50; }
+  </style>
+</head>
+<body>
+
+  <div id="top-ui">
+    <div id="center"></div>
+
+    <div id="right">
+      <div>Total Points: <span id="points">0</span></div>
+      <div>Points/tick: <span id="ppt">1.00</span></div>
+      <div>Tick rate: <span id="tickrate">1.00</span>x</div>
+      <div>Crit Chance: <span id="critChance">0.0%</span></div>
+      <div>Crit Power: <span id="critPower">0.0%</span></div>
+    </div>
+  </div>
+
+  <div id="bottom-bar">
+    <div id="main-bar"><div id="main-progress"></div></div>
+  </div>
+
+<script>
+  // ====== Economy ======
+  // These points are generated per tick and are also the "resource" that fills bars.
+  let totalPoints = 0;
+
+  // Normal completion increases pointsPerTick
+  let pointsPerTick = 1;
+
+  // Special completion increases tickRate (more point-generating ticks per second)
+  let tickRate = 1.0;
+
+  // Crit system: chance% and power% bonus
+  let critChance = 0; // %
+  let critPower  = 0; // %
+
+  // ====== Scaling: required points per bar type ======
+  // +20% required points each time THAT bar completes.
+  const baseRequired = { normal: 20, special: 30, critChance: 40, critPower: 50 };
+  const completedCounts = { normal: 0, special: 0, critChance: 0, critPower: 0 };
+
+  function requiredPoints(type) {
+    return Math.ceil(baseRequired[type] * Math.pow(1.2, completedCounts[type]));
+  }
+
+  // ====== Main bar (also a target in rotation) ======
+  let mainProgress = 0; // 0..100 visual
+
+  // Rotation among ACTIVE bars + main bar
+  let rotationIndex = 0;
+
+  // For fractional tickRate
+  let tickAccumulator = 0;
+
+  // ====== UI refs ======
+  const centerEl = document.getElementById('center');
+  const pointsEl = document.getElementById('points');
+  const pptEl = document.getElementById('ppt');
+  const tickrateEl = document.getElementById('tickrate');
+  const critChanceEl = document.getElementById('critChance');
+  const critPowerEl = document.getElementById('critPower');
+  const mainProgressEl = document.getElementById('main-progress');
+
+  // ====== Bars (always visible) ======
+  const order = ['normal','special','critChance','critPower'];
+  const labels = {
+    normal: 'Normal Bar',
+    special: 'Special Bar',
+    critChance: 'Crit Chance Bar',
+    critPower: 'Crit Power Bar'
+  };
+
+  const bars = {};
+  for (const type of order) {
+    bars[type] = {
+      type,
+      active: false,
+
+      // now measured in POINTS, not ticks
+      progress: 0,
+      required: 0,
+
+      el: null,
+      progressEl: null,
+      barEl: null,
+      textEl: null,
+      metaEl: null
+    };
+  }
+
+  function updateStats() {
+    pointsEl.textContent = totalPoints.toFixed(1);
+    pptEl.textContent = pointsPerTick.toFixed(2);
+    tickrateEl.textContent = tickRate.toFixed(2);
+    critChanceEl.textContent = `${critChance.toFixed(1)}%`;
+    critPowerEl.textContent = `${critPower.toFixed(1)}%`;
+  }
+
+  function setBarActive(type, isActive) {
+    const b = bars[type];
+    b.active = isActive;
+    b.el.classList.toggle('inactive', !isActive);
+  }
+
+  function setInactiveMeta(type) {
+    const b = bars[type];
+    b.required = requiredPoints(type);
+    b.metaEl.textContent = `Inactive • Required: ${b.required} points`;
+    b.textEl.textContent = `0 / ${b.required}`;
+    b.progressEl.style.width = '0%';
+  }
+
+  function resetBar(type) {
+    const b = bars[type];
+    b.progress = 0;
+    setBarActive(type, false);
+    setInactiveMeta(type);
+
+    // keep rotation index safe
+    const activeList = getActiveBarsInOrder();
+    const totalTargets = activeList.length + 1;
+    if (rotationIndex >= totalTargets) rotationIndex = 0;
+  }
+
+  function activateBar(type) {
+    const b = bars[type];
+    if (b.active) return;
+
+    b.progress = 0;
+    b.required = requiredPoints(type);
+    b.metaEl.textContent = `Active • Required: ${b.required} points`;
+    b.textEl.textContent = `0 / ${b.required}`;
+    b.progressEl.style.width = '0%';
+    setBarActive(type, true);
+
+    const activeList = getActiveBarsInOrder();
+    const totalTargets = activeList.length + 1;
+    if (rotationIndex >= totalTargets) rotationIndex = 0;
+  }
+
+  function completeBar(type) {
+    // Rewards on completion
+    if (type === 'normal') pointsPerTick += 1;
+    else if (type === 'special') tickRate += 0.20;
+    else if (type === 'critChance') critChance += 2;
+    else if (type === 'critPower') critPower += 10;
+
+    // Increase future requirement for this bar type by 20%
+    completedCounts[type] += 1;
+
+    // Become inactive until started again
+    resetBar(type);
+    updateStats();
+  }
+
+  function getActiveBarsInOrder() {
+    const list = [];
+    for (const t of order) if (bars[t].active) list.push(bars[t]);
+    return list;
+  }
+
+  // Crit: X% chance to give Y% MORE points on that tick.
+  function generatePointsForOneTick() {
+    const base = pointsPerTick;
+    let gained = base;
+
+    const roll = Math.random() * 100;
+    if (roll < critChance && critChance > 0 && critPower > 0) {
+      gained = base * (1 + (critPower / 100));
+    }
+
+    totalPoints += gained;
+    return gained; // <-- important: these points will fill a bar
+  }
+
+  function flashAddedSegment(bar, prevPct, newPct) {
+    const widthPct = Math.max(0, newPct - prevPct);
+    if (widthPct <= 0) return;
+
+    const flash = document.createElement('div');
+    flash.className = 'bar-flash';
+    flash.style.left = prevPct + '%';
+    flash.style.width = widthPct + '%';
+
+    bar.barEl.appendChild(flash);
+    requestAnimationFrame(() => { flash.style.opacity = '0'; });
+    setTimeout(() => flash.remove(), 520);
+  }
+
+  // ====== Render bars (always visible) ======
+  function renderBars() {
+    centerEl.innerHTML = '';
+    for (const type of order) {
+      const b = bars[type];
+
+      const card = document.createElement('div');
+      card.className = 'bar-card inactive';
+      card.innerHTML = `
+        <div class="bar-top">
+          <div class="bar-title">${labels[type]}</div>
+          <div class="bar-meta" data-meta></div>
+        </div>
+
+        <div class="bar" data-bar>
+          <div class="bar-progress" data-progress></div>
+          <div class="bar-text" data-text></div>
+        </div>
+
+        <div class="bar-actions">
+          <button data-activate>Activate</button>
+          <button data-cancel>Cancel</button>
+        </div>
+      `;
+
+      b.el = card;
+      b.barEl = card.querySelector('[data-bar]');
+      b.progressEl = card.querySelector('[data-progress]');
+      b.textEl = card.querySelector('[data-text]');
+      b.metaEl = card.querySelector('[data-meta]');
+
+      // initial inactive display
+      setInactiveMeta(type);
+      setBarActive(type, false);
+
+      card.querySelector('[data-activate]').onclick = () => activateBar(type);
+      card.querySelector('[data-cancel]').onclick = () => resetBar(type);
+
+      centerEl.appendChild(card);
+    }
+  }
+
+  // ====== Main game tick ======
+  function tick() {
+    // We may produce multiple "point-generating ticks" per second via tickRate.
+    tickAccumulator += tickRate;
+
+    // For each generated tick, we also distribute those points to ONE bar/main in rotation.
+    while (tickAccumulator >= 1) {
+      const produced = generatePointsForOneTick(); // points resource produced this tick
+
+      const activeBars = getActiveBarsInOrder();
+      const totalTargets = activeBars.length + 1; // + main
+      if (totalTargets === 0) break;
+
+      const target = rotationIndex % totalTargets;
+
+      if (target === activeBars.length) {
+        // MAIN BAR receives the produced points (purely visual loop)
+        mainProgress += produced;
+        // keep it in 0..100 range
+        mainProgress = mainProgress % 100;
+        mainProgressEl.style.width = mainProgress + '%';
+      } else {
+        const b = activeBars[target];
+
+        const prevPct = (b.progress / b.required) * 100;
+
+        // Add produced points to this bar
+        b.progress += produced;
+
+        // Clamp for display (can overflow slightly on last hit)
+        const shownProgress = Math.min(b.progress, b.required);
+        const newPct = (shownProgress / b.required) * 100;
+
+        b.textEl.textContent = `${shownProgress.toFixed(1)} / ${b.required}`;
+        b.progressEl.style.width = newPct + '%';
+
+        // Flash the newly added portion (based on display pct)
+        flashAddedSegment(b, prevPct, newPct);
+
+        if (b.progress >= b.required) {
+          completeBar(b.type);
+          // completion changes required text immediately via resetBar()
+          updateStats();
+          // After completion, we still advance rotation once below
+        }
+      }
+
+      rotationIndex = (rotationIndex + 1) % (getActiveBarsInOrder().length + 1);
+      tickAccumulator -= 1;
+    }
+
+    updateStats();
+  }
+
+  // init
+  renderBars();
+  updateStats();
+  setInterval(tick, 1000);
+</script>
+
+</body>
+</html>
